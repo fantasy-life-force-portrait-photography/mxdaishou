@@ -556,7 +556,7 @@ function serveStatic(req, res, url) {
         res.writeHead(200, { 'Content-Type': MIME['.html'] }); res.end(html);
       });
     }
-    res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream', 'Cache-Control': 'public, max-age=3600' });
+    res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream', 'Cache-Control': 'no-cache' });
     res.end(data);
   });
 }
