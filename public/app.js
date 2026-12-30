@@ -441,6 +441,7 @@ async function viewMine() {
     </div>
     <div class="menu">
       ${menu.map(([kind, icon, label, n]) => `<button onclick="go('myList',{kind:'${kind}',title:'${label}'})">${icon} ${label}<span class="badge">${n}</span><span class="arrow">›</span></button>`).join('')}
+      ${ME.role === 'admin' ? '<button onclick="go(\'admin\')">🛠️ 管理后台<span class="badge">管理员</span><span class="arrow">›</span></button>' : ''}
       <button onclick="go('settings')">⚙️ 设置<span class="arrow" style="margin-left:auto">›</span></button>
       <button onclick="logout()" style="color:var(--red)">🚪 退出登录</button>
     </div>`;
@@ -539,6 +540,148 @@ async function submitRegister() {
   } catch (e) { toast(e.message); }
 }
 
+/* ---------- 管理后台（仅管理员） ---------- */
+let adminTab = 'overview';
+let adminConvs = [];   // 咨询会话分组缓存，回复时按下标取参数
+let adminConsults = []; // 客服咨询（服务申请）缓存
+const ADMIN_TABS = [['overview', '概览'], ['messages', '咨询消息'], ['users', '用户金额'], ['orders', '订单'], ['listings', '商品价格'], ['services', '服务申请']];
+function setAdminTab(t) { adminTab = t; render(); }
+
+async function viewAdmin() {
+  if (!requireLogin({ name: 'admin' })) return;
+  if (ME.role !== 'admin') { toast('无管理员权限'); return go('mine'); }
+  tabbar('mine');
+  let body = '';
+  if (adminTab === 'overview') {
+    const o = await api('/api/admin/overview');
+    const cards = [['用户总数', o.userCount], ['商品数', o.listingCount], ['订单数', o.orderCount],
+      ['订单总金额', money(o.orderTotal)], ['用户余额总额', money(o.balanceTotal)],
+      ['咨询消息数', o.messageCount], ['服务申请数', o.serviceCount]];
+    body = `<div class="stat-grid">${cards.map(([label, v]) =>
+      `<div class="stat-card"><div class="v">${esc(v)}</div><div class="k">${esc(label)}</div></div>`).join('')}</div>
+      <p style="color:var(--muted);font-size:12px;padding:6px 16px;line-height:1.7">咨询消息在「咨询消息」页签查看和回复；改用户钱包余额在「用户金额」；改订单金额/状态在「订单」；改商品售价在「商品价格」。</p>`;
+  } else if (adminTab === 'messages') {
+    const [{ messages }, { services }] = await Promise.all([api('/api/admin/messages'), api('/api/admin/services')]);
+    adminConsults = services.filter(s => s.type === '客服咨询');
+    const groups = {};
+    for (const m of messages) {
+      const key = m.userId + '|' + m.peer;
+      if (!groups[key]) groups[key] = { userId: m.userId, username: m.username, peer: m.peer, listingId: 0, listingTitle: '', msgs: [] };
+      groups[key].msgs.push(m);
+      if (m.listingId) { groups[key].listingId = m.listingId; groups[key].listingTitle = m.listingTitle || groups[key].listingTitle; }
+    }
+    adminConvs = Object.values(groups).sort((a, b) =>
+      b.msgs[b.msgs.length - 1].created - a.msgs[a.msgs.length - 1].created);
+    body = `
+      ${adminConsults.length ? `<div class="section-title" style="padding:0 16px">客服咨询（${adminConsults.length}）</div>` +
+        adminConsults.map((s, i) => `
+        <div class="record"><h3>${esc(s.username)} · ${esc(s.game || '未选游戏')}</h3>
+          <div class="meta">${Object.entries(s.fields || {}).map(([k, v]) => `${esc(k)}：${esc(v)}`).join('<br>')}
+          <br>状态：<span class="status">${esc(s.status)}</span> · ${fmtDate(s.created)}</div>
+          <div class="inline-edit"><input id="consult-reply-${i}" placeholder="回复这位用户（发到他的消息页）">
+          <button onclick="adminReplyConsult(${i})">回复</button></div>
+        </div>`).join('') : ''}
+      <div class="section-title" style="padding:0 16px">站内咨询会话（${adminConvs.length}）</div>
+      ${adminConvs.length ? adminConvs.map((c, i) => `
+        <div class="record"><h3>${esc(c.username)} ↔ ${esc(c.peer)}</h3>
+          ${c.listingTitle ? `<div class="meta">商品：${esc(c.listingTitle)}</div>` : ''}
+          <div class="conv">${c.msgs.map(m => `
+            <div class="bubble-row ${m.from === 'user' ? '' : 'me'}"><div class="bubble">
+            <div class="who">${m.from === 'user' ? esc(c.username) : (m.from === 'system' ? '系统' : '卖家/客服')} · ${fmtDate(m.created).slice(5)}</div>${esc(m.text)}</div></div>`).join('')}
+          </div>
+          ${c.peer === '系统消息' ? '' : `<div class="inline-edit"><input id="conv-reply-${i}" placeholder="以卖家/客服身份回复">
+          <button onclick="adminReplyConv(${i})">回复</button></div>`}
+        </div>`).join('') : '<div class="empty">暂无咨询消息</div>'}`;
+  } else if (adminTab === 'users') {
+    const { users } = await api('/api/admin/users');
+    body = users.map(u => `
+      <div class="record"><h3>${esc(u.username)}${u.role === 'admin' ? ' <span class="tag blue">管理员</span>' : ''}</h3>
+        <div class="meta">手机号 ${esc(u.phone)} · 注册于 ${fmtDate(u.created)}<br>订单 ${u.orderCount} · 发布 ${u.listingCount} · 当前余额 <span class="price" style="font-size:15px">${money(u.balance)}</span></div>
+        <div class="inline-edit"><input id="bal-${u.id}" type="number" step="0.01" min="0" value="${esc(u.balance)}" placeholder="新余额（元）">
+        <button onclick="adminSaveBalance(${u.id})">保存余额</button></div>
+      </div>`).join('') || '<div class="empty">暂无用户</div>';
+  } else if (adminTab === 'orders') {
+    const { orders } = await api('/api/admin/orders');
+    body = orders.length ? orders.map(o => `
+      <div class="record"><h3>${esc(o.title)}</h3>
+        <div class="meta">买家 ${esc(o.username)} · ${esc(o.game)} · 订单号 ${o.id} · ${fmtDate(o.created)}${o.deposit ? `<br>押金 ${money(o.deposit)}` : ''}</div>
+        <label>订单金额（元）</label>
+        <div class="inline-edit"><input id="ord-price-${o.id}" type="number" step="0.01" min="0" value="${esc(o.price)}"></div>
+        <label>订单状态</label>
+        <div class="inline-edit"><input id="ord-status-${o.id}" value="${esc(o.status)}">
+        <button onclick="adminSaveOrder(${o.id})">保存</button></div>
+      </div>`).join('') : '<div class="empty">暂无订单</div>';
+  } else if (adminTab === 'listings') {
+    const { listings } = await api('/api/admin/listings');
+    body = listings.map(l => `
+      <div class="record"><h3>${esc(l.title)}</h3>
+        <div class="meta">${esc(l.game)} · ${esc(l.server)} · 卖家 ${esc(l.sellerName)} · 编号 ${l.id}${l.category === 'rent' ? ' · 租金/天' : ''}</div>
+        <div class="inline-edit"><input id="lst-price-${l.id}" type="number" step="0.01" min="0" value="${esc(l.price)}" placeholder="新价格（元）">
+        <button onclick="adminSaveListing(${l.id})">保存价格</button></div>
+      </div>`).join('') || '<div class="empty">暂无商品</div>';
+  } else if (adminTab === 'services') {
+    const { services } = await api('/api/admin/services');
+    body = services.length ? services.map(s => `
+      <div class="record"><h3>${esc(s.type)}${s.game ? ' · ' + esc(s.game) : ''}</h3>
+        <div class="meta">用户 ${esc(s.username)} · ${fmtDate(s.created)} · 编号 ${s.id}
+        ${s.fields ? '<br>' + Object.entries(s.fields).map(([k, v]) => `${esc(k)}：${esc(v)}`).join('<br>') : ''}</div>
+        <label>处理状态</label>
+        <div class="inline-edit"><input id="svc-status-${s.id}" value="${esc(s.status)}">
+        <button onclick="adminSaveService(${s.id})">保存</button></div>
+      </div>`).join('') : '<div class="empty">暂无服务申请</div>';
+  }
+  $('#app').innerHTML = `
+    <div class="topbar"><div class="tabs"><button onclick="go('mine')">‹ 返回</button><button class="on">管理后台</button></div></div>
+    <div class="chips admin-tabs">${ADMIN_TABS.map(([k, label]) =>
+      `<button class="chip ${adminTab === k ? 'on' : ''}" style="padding:7px 16px" onclick="setAdminTab('${k}')">${label}</button>`).join('')}</div>
+    ${body}<div style="height:24px"></div>`;
+}
+async function adminSaveBalance(id) {
+  try {
+    const r = await post('/api/admin/users/' + id + '/balance', { balance: Number($('#bal-' + id).value) });
+    if (ME && r.user.id === ME.id) ME.balance = r.user.balance;
+    toast(r.user.username + ' 余额已改为 ' + money(r.user.balance));
+    render();
+  } catch (e) { toast(e.message); }
+}
+async function adminSaveOrder(id) {
+  try {
+    await post('/api/admin/orders/' + id, { price: Number($('#ord-price-' + id).value), status: $('#ord-status-' + id).value.trim() });
+    toast('订单已保存'); render();
+  } catch (e) { toast(e.message); }
+}
+async function adminSaveListing(id) {
+  try {
+    const r = await post('/api/admin/listings/' + id, { price: Number($('#lst-price-' + id).value) });
+    toast('商品价格已改为 ' + money(r.listing.price)); render();
+  } catch (e) { toast(e.message); }
+}
+async function adminSaveService(id) {
+  try {
+    await post('/api/admin/services/' + id, { status: $('#svc-status-' + id).value.trim() });
+    toast('状态已保存'); render();
+  } catch (e) { toast(e.message); }
+}
+async function adminReplyConv(i) {
+  const c = adminConvs[i];
+  const text = $('#conv-reply-' + i).value.trim();
+  if (!text) return toast('回复内容不能为空');
+  try {
+    await post('/api/admin/reply', { userId: c.userId, peer: c.peer, listingId: c.listingId, text });
+    toast('已回复 ' + c.username); render();
+  } catch (e) { toast(e.message); }
+}
+async function adminReplyConsult(i) {
+  const s = adminConsults[i];
+  const text = $('#consult-reply-' + i).value.trim();
+  if (!text) return toast('回复内容不能为空');
+  try {
+    await post('/api/admin/reply', { userId: s.userId, peer: '客服', listingId: 0, text });
+    await post('/api/admin/services/' + s.id, { status: '已回复' });
+    toast('已回复 ' + s.username); render();
+  } catch (e) { toast(e.message); }
+}
+
 /* ---------- 路由 ---------- */
 async function render() {
   try {
@@ -555,6 +698,7 @@ async function render() {
       case 'mine': return await viewMine();
       case 'myList': return await viewMyList();
       case 'settings': return viewSettings();
+      case 'admin': return await viewAdmin();
       case 'login': return viewLogin();
       case 'register': return viewRegister();
       default: return await viewHome();
