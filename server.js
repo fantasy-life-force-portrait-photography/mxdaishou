@@ -17,6 +17,7 @@ const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const DB_FILE = path.join(DATA_DIR, 'db.json');
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const SESSION_DAYS = 30;
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '';
 
 if (SESSION_SECRET === 'change-me-in-production') {
   console.warn('[警告] 未设置 SESSION_SECRET 环境变量，正式上线前请在 .env 中设置一串随机字符。');
@@ -155,7 +156,31 @@ function currentUser(req) {
   return db.users.find(u => u.id === s.userId) || null;
 }
 function publicUser(u) {
-  return { id: u.id, username: u.username, phoneMasked: u.phone.replace(/(\d{3})\d{4}(\d{4})/, '$1****$2'), balance: u.balance, created: u.created };
+  return { id: u.id, username: u.username, phoneMasked: u.phone.replace(/(\d{3})\d{4}(\d{4})/, '$1****$2'), balance: u.balance, created: u.created, role: u.role || 'user' };
+}
+
+/* ---------------- 管理员账号 ----------------
+ * 只有设置了 ADMIN_PASSWORD 环境变量才会开通/同步管理员，避免公开代码里有默认弱口令。
+ * admin 已存在时每次启动把密码同步为环境变量的值：忘了密码改环境变量重启即可重置。
+ * 因此管理员改密码请改环境变量，不要只在站内改（重启会被环境变量覆盖）。 */
+function ensureAdmin() {
+  if (!ADMIN_PASSWORD) {
+    console.warn('[提示] 未设置 ADMIN_PASSWORD 环境变量，管理员账号未开通。设置 ADMIN_PASSWORD=你的管理员密码 后重启即可开通 admin 账号。');
+    return;
+  }
+  let admin = db.users.find(u => u.username === 'admin');
+  const salt = crypto.randomBytes(16).toString('hex');
+  if (!admin) {
+    admin = { id: nextId('user'), username: 'admin', phone: '10000000000', salt, hash: hashPassword(ADMIN_PASSWORD, salt), balance: 0, created: Date.now(), role: 'admin' };
+    db.users.push(admin);
+    console.log('[管理员] admin 账号已开通，用用户名 admin + ADMIN_PASSWORD 的值登录。');
+  } else {
+    admin.role = 'admin';
+    admin.salt = salt;
+    admin.hash = hashPassword(ADMIN_PASSWORD, salt);
+    console.log('[管理员] admin 密码已同步为 ADMIN_PASSWORD 环境变量的值。');
+  }
+  save();
 }
 function sendJson(res, code, obj, headers) {
   const body = JSON.stringify(obj);
@@ -198,10 +223,11 @@ async function api(req, res, url) {
     if (password.length < 6 || password.length > 64) return sendJson(res, 400, { error: '密码需为6-64位' });
     if (password !== confirm) return sendJson(res, 400, { error: '两次输入的密码不一致' });
     if (!b.agree) return sendJson(res, 400, { error: '请先勾选同意用户协议与隐私政策' });
+    if (username.toLowerCase() === 'admin') return sendJson(res, 400, { error: '该用户名已被注册' });
     if (db.users.some(u => u.username === username)) return sendJson(res, 400, { error: '该用户名已被注册' });
     if (db.users.some(u => u.phone === phone)) return sendJson(res, 400, { error: '该手机号已被注册' });
     const salt = crypto.randomBytes(16).toString('hex');
-    const u = { id: nextId('user'), username, phone, salt, hash: hashPassword(password, salt), balance: 0, created: Date.now() };
+    const u = { id: nextId('user'), username, phone, salt, hash: hashPassword(password, salt), balance: 0, created: Date.now(), role: 'user' };
     db.users.push(u);
     db.messages.push({ id: nextId('message'), userId: u.id, peer: '系统消息', listingId: 0, from: 'system', text: '欢迎来到平台！交易请优先使用中介担保，谨防私下转账诈骗。', created: Date.now() });
     return startSession(req, res, u);
@@ -374,6 +400,135 @@ async function api(req, res, url) {
     });
   }
 
+  /* ---------------- 管理员后台 API ---------------- */
+  if (p.startsWith('/api/admin/')) {
+    if (!user) return needLogin();
+    if ((user.role || 'user') !== 'admin') return sendJson(res, 403, { error: '无管理员权限' });
+    const usernameOf = (id) => { const u = db.users.find(x => x.id === id); return u ? u.username : '（已删除用户）'; };
+    const validMoney = (v) => {
+      if (typeof v !== 'number' && typeof v !== 'string') return NaN;
+      if (typeof v === 'string' && v.trim() === '') return NaN;
+      const n = Number(v);
+      if (!Number.isFinite(n) || n < 0 || n > 100000000) return NaN;
+      return Math.round(n * 100) / 100;
+    };
+
+    if (p === '/api/admin/overview' && method === 'GET') {
+      return sendJson(res, 200, {
+        userCount: db.users.length,
+        listingCount: db.listings.length,
+        orderCount: db.orders.length,
+        orderTotal: Math.round(db.orders.reduce((s, o) => s + (o.price || 0), 0) * 100) / 100,
+        balanceTotal: Math.round(db.users.reduce((s, u) => s + (u.balance || 0), 0) * 100) / 100,
+        messageCount: db.messages.filter(m => m.from === 'user').length,
+        serviceCount: db.services.length,
+      });
+    }
+
+    if (p === '/api/admin/users' && method === 'GET') {
+      return sendJson(res, 200, {
+        users: db.users.slice().sort((a, b) => a.created - b.created).map(u => ({
+          id: u.id, username: u.username, phone: u.phone, balance: u.balance, created: u.created, role: u.role || 'user',
+          orderCount: db.orders.filter(o => o.userId === u.id).length,
+          listingCount: db.listings.filter(l => l.sellerId === u.id).length,
+        })),
+      });
+    }
+
+    const balMatch = p.match(/^\/api\/admin\/users\/(\d+)\/balance$/);
+    if (balMatch && method === 'POST') {
+      const target = db.users.find(u => u.id === Number(balMatch[1]));
+      if (!target) return sendJson(res, 404, { error: '用户不存在' });
+      const b = await readBody(req);
+      const balance = validMoney(b.balance);
+      if (Number.isNaN(balance)) return sendJson(res, 400, { error: '余额需为大于等于0的数字' });
+      target.balance = balance;
+      save();
+      return sendJson(res, 200, { user: { id: target.id, username: target.username, phone: target.phone, balance: target.balance, role: target.role || 'user' } });
+    }
+
+    if (p === '/api/admin/messages' && method === 'GET') {
+      const messages = db.messages.slice().sort((a, b) => a.created - b.created).map(m => {
+        const l = m.listingId ? db.listings.find(x => x.id === m.listingId) : null;
+        return Object.assign({}, m, { username: usernameOf(m.userId), listingTitle: l ? l.title : '' });
+      });
+      return sendJson(res, 200, { messages });
+    }
+
+    if (p === '/api/admin/reply' && method === 'POST') {
+      const b = await readBody(req);
+      const target = db.users.find(u => u.id === Number(b.userId));
+      if (!target) return sendJson(res, 404, { error: '用户不存在' });
+      const text = str(b.text, 500);
+      if (!text) return sendJson(res, 400, { error: '回复内容不能为空' });
+      const peer = str(b.peer, 40) || '客服';
+      const listingId = Number(b.listingId) || 0;
+      const msg = { id: nextId('message'), userId: target.id, peer, listingId, from: 'seller', text, created: Date.now() };
+      db.messages.push(msg);
+      save();
+      return sendJson(res, 200, { message: Object.assign({}, msg, { username: target.username }) });
+    }
+
+    if (p === '/api/admin/orders' && method === 'GET') {
+      return sendJson(res, 200, { orders: db.orders.map(o => Object.assign({}, o, { username: usernameOf(o.userId) })) });
+    }
+
+    const orderMatch = p.match(/^\/api\/admin\/orders\/(\d+)$/);
+    if (orderMatch && method === 'POST') {
+      const order = db.orders.find(o => o.id === Number(orderMatch[1]));
+      if (!order) return sendJson(res, 404, { error: '订单不存在' });
+      const b = await readBody(req);
+      let changed = false;
+      if (b.price !== undefined) {
+        const price = validMoney(b.price);
+        if (Number.isNaN(price)) return sendJson(res, 400, { error: '订单金额需为大于等于0的数字' });
+        order.price = price; changed = true;
+      }
+      if (b.status !== undefined) {
+        const status = str(b.status, 60);
+        if (!status) return sendJson(res, 400, { error: '订单状态不能为空' });
+        order.status = status; changed = true;
+      }
+      if (!changed) return sendJson(res, 400, { error: '没有要修改的内容' });
+      save();
+      return sendJson(res, 200, { order: Object.assign({}, order, { username: usernameOf(order.userId) }) });
+    }
+
+    if (p === '/api/admin/listings' && method === 'GET') {
+      return sendJson(res, 200, { listings: db.listings.map(l => listingView(l, user)) });
+    }
+
+    const listingMatch = p.match(/^\/api\/admin\/listings\/(\d+)$/);
+    if (listingMatch && method === 'POST') {
+      const listing = db.listings.find(l => l.id === Number(listingMatch[1]));
+      if (!listing) return sendJson(res, 404, { error: '商品不存在' });
+      const b = await readBody(req);
+      const price = validMoney(b.price);
+      if (Number.isNaN(price)) return sendJson(res, 400, { error: '商品价格需为大于等于0的数字' });
+      listing.price = price;
+      save();
+      return sendJson(res, 200, { listing: listingView(listing, user) });
+    }
+
+    if (p === '/api/admin/services' && method === 'GET') {
+      return sendJson(res, 200, { services: db.services.map(s => Object.assign({}, s, { username: usernameOf(s.userId) })) });
+    }
+
+    const serviceMatch = p.match(/^\/api\/admin\/services\/(\d+)$/);
+    if (serviceMatch && method === 'POST') {
+      const service = db.services.find(s => s.id === Number(serviceMatch[1]));
+      if (!service) return sendJson(res, 404, { error: '服务申请不存在' });
+      const b = await readBody(req);
+      const status = str(b.status, 60);
+      if (!status) return sendJson(res, 400, { error: '状态不能为空' });
+      service.status = status;
+      save();
+      return sendJson(res, 200, { service: Object.assign({}, service, { username: usernameOf(service.userId) }) });
+    }
+
+    return sendJson(res, 404, { error: '接口不存在' });
+  }
+
   return sendJson(res, 404, { error: '接口不存在' });
 }
 
@@ -407,6 +562,7 @@ function serveStatic(req, res, url) {
 }
 
 load();
+ensureAdmin();
 const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, 'http://localhost');
